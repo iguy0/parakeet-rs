@@ -97,6 +97,8 @@ for chunk in audio.chunks(CHUNK_SIZE) {
 ```
 
 **Cohere Transcribe 2 (Offline Multilingual)**: 2B and 450M "nano", 14 languages with optional auto-detect, verbatim or clean transcripts (yes, "parakeets🦜" talk about more than just NVIDIA right?? :-P)
+
+Supported models: [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (2B) and [CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (450M). They replace [CohereLabs/cohere-transcribe-03-2026](https://huggingface.co/CohereLabs/cohere-transcribe-03-2026), which no longer loads: `transcribe_audio` now takes a `CohereTranscriptMode` instead of the punctuation and ITN flags.
 ```toml
 parakeet-rs = { version = "0.3", features = ["cohere"] }
 ```
@@ -242,7 +244,7 @@ Download links for every model are in the table above.
 - CTC, Granite TurboCTC, TDT, and Fluid Speech Pro: offline ASR. TDT and Fluid Speech Pro cover 25 languages with automatic language detection
 - EOU, Nemotron (English and multilingual 3.5), and Multitalker: streaming ASR
 - Unified: offline and buffered streaming RNNT
-- Cohere Transcribe 2 and Nano: offline multilingual ASR, 14 languages, long-form supported
+- Cohere Transcribe 2 (`cohere-transcribe-2.0`) and Nano (`cohere-transcribe-2.0-nano`): offline multilingual ASR, 14 languages, long-form supported. They replace `cohere-transcribe-03-2026`
 - Sortformer v2, v2.1, Ultra 8-speaker, and Nemotron-3 Diarization: speaker diarization
 - Ark ASR: offline speech-LLM (Whisper encoder and Qwen2 LM, greedy)
 - oruk-fourier-2b INT4 and mixed INT4/INT8: ONNX bundles only, no Rust loader in this crate yet

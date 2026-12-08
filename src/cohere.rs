@@ -1,7 +1,9 @@
 //! Cohere Transcribe 2 ASR engine.
 //!
-//! RoPE FastConformer encoder + lightweight Transformer decoder, in a 2B and a
-//! 450M ("nano") size. Takes raw 16 kHz mono f32 audio, returns transcribed
+//! Loads `CohereLabs/cohere-transcribe-2.0` (2B) and
+//! `CohereLabs/cohere-transcribe-2.0-nano` (450M), which replace
+//! `cohere-transcribe-03-2026`. RoPE FastConformer encoder + lightweight
+//! Transformer decoder. Takes raw 16 kHz mono f32 audio, returns transcribed
 //! text. 14 languages, set explicitly or detected by the model, and verbatim or
 //! clean transcripts.
 //!

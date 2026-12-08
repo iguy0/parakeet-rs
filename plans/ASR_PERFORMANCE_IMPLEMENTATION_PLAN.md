@@ -1,5 +1,7 @@
 # ASR Performance and Feature-Fit Implementation Plan - parakeet-rs
 
+> **Model change:** the Cohere results below were measured with `cohere-transcribe-03-2026`, since replaced by `cohere-transcribe-2.0` and `cohere-transcribe-2.0-nano`. Current figures are in `AGENTS.md` (section 4, Testing).
+
 **Last updated:** 2026-10-25
 **Current phase:** Phase 7 partial. The steady-state Cohere decoder matches the merged graph; mean step time dropped about 10 ms and RTFx did not improve.
 

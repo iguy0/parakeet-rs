@@ -1,7 +1,10 @@
 /*
-Cohere Transcribe 2 — offline multilingual transcription (2B or nano).
+Cohere Transcribe 2 — offline multilingual transcription with
+CohereLabs/cohere-transcribe-2.0 (2B) or -2.0-nano (450M).
 
-Export a checkpoint first:
+Download the nano INT8 ONNX from
+https://huggingface.co/investguy/cohere-transcribe-2.0-nano-int8-onnx
+or export either checkpoint:
   python scripts/export_cohere_transcribe2.py \
     --model CohereLabs/cohere-transcribe-2.0 --output-dir ./cohere
 

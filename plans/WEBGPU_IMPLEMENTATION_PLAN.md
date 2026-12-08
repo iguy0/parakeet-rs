@@ -1,5 +1,7 @@
 # WebGPU Implementation Plan — parakeet-rs
 
+> **Model change:** the Cohere results below were measured with `cohere-transcribe-03-2026`, since replaced by `cohere-transcribe-2.0` and `cohere-transcribe-2.0-nano`. Current figures are in `AGENTS.md` (section 4, Testing).
+
 ## Implementation Progress
 
 | Phase | Status | Notes |
