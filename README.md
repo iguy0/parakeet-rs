@@ -19,7 +19,7 @@ Note: CoreML is unstable with this model. For Apple, use WebGPU EP (uses metal u
 | Unified | Hybrid | `transcribe_audio`/`transcribe_file` (offline, no chunking) **or** `transcribe_chunk` + `flush` (buffered streaming with persisted cache) — same struct, `reset()` clears state |
 | CTC | Offline/batch | Stateless; one call per clip (~4-5 min limit) |
 | TDT | Offline/batch | Stateless; one call per clip (~4-5 min limit) |
-| Cohere Transcribe | Offline/batch | Stateless; one call per clip. Long-form audio just means the caller splits it and calls `transcribe_audio` repeatedly — no cache carries over between those calls |
+| Cohere Transcribe 2 | Offline/batch | Stateless; one window per call (35 s). `transcribe_audio_long` splits longer audio at quiet points — no cache carries over between windows |
 | Ark ASR | Offline/batch | Stateless; one call per clip, fixed-length KV cache sized by the model manifest, greedy-only |
 
 "Streaming" here means the model keeps encoder/decoder state (`*Cache`/`*Handle`) alive between calls so you can feed real-time audio chunk-by-chunk. "Offline/batch" means each call is independent — splitting long audio into pieces is just repeated one-shot calls, not shared streaming state.
@@ -96,20 +96,20 @@ for chunk in audio.chunks(CHUNK_SIZE) {
 }
 ```
 
-**Cohere Transcribe (Offline Multilingual)**: 14 languages, punctuation & ITN toggles (yes, "parakeets🦜" talk about more than just NVIDIA right?? :-P)
+**Cohere Transcribe 2 (Offline Multilingual)**: 2B and 450M "nano", 14 languages with optional auto-detect, verbatim or clean transcripts (yes, "parakeets🦜" talk about more than just NVIDIA right?? :-P)
 ```toml
 parakeet-rs = { version = "0.3", features = ["cohere"] }
 ```
 ```rust
-use parakeet_rs::CohereASR;
+use parakeet_rs::{CohereASR, CohereTranscriptMode};
 
 let mut model = CohereASR::from_pretrained("./cohere", None)?;
 
-// audio: Vec<f32>, 16kHz mono (long-form supported)
-let text = model.transcribe_audio(&audio, "en", true, false)?; // lang, pnc, itn
+// audio: Vec<f32>, 16kHz mono, any length. Language: an ISO code or "auto".
+let text = model.transcribe_audio_long(&audio, "en", CohereTranscriptMode::Verbatim)?;
 println!("{}", text);
 ```
-See `examples/cohere.rs` for a runnable demo.
+Export either size to INT8 ONNX with `scripts/export_cohere_transcribe2.py` (needs a `transformers` that has `cohere_asr_v2`). See `examples/cohere.rs` for a runnable demo.
 
 **Multitalker (Streaming Multi-Speaker ASR)**: Speaker-attributed transcription
 ```toml
@@ -200,7 +200,8 @@ Weights are downloaded separately. Put every file for one model in the same dire
 | Nemotron 3.5 multilingual 0.6B | [altunenes/parakeet-rs `nemotron-3.5-asr-streaming-0.6b-onnx`](https://huggingface.co/altunenes/parakeet-rs/tree/main/nemotron-3.5-asr-streaming-0.6b-onnx) | [nvidia/nemotron-3.5-asr-streaming-0.6b](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) |
 | Unified EN 0.6B | [bobNight/parakeet-unified-en-0.6b-onnx](https://huggingface.co/bobNight/parakeet-unified-en-0.6b-onnx) | [nvidia/parakeet-unified-en-0.6b](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) |
 | Multitalker 0.6B v1 | [smcleod INT8](https://huggingface.co/smcleod/multitalker-parakeet-streaming-0.6b-v1-onnx-int8) | [nvidia/multitalker-parakeet-streaming-0.6b-v1](https://huggingface.co/nvidia/multitalker-parakeet-streaming-0.6b-v1) |
-| Cohere Transcribe 03-2026 | [onnx-community/cohere-transcribe-03-2026-ONNX](https://huggingface.co/onnx-community/cohere-transcribe-03-2026-ONNX) | [CohereLabs/cohere-transcribe-03-2026](https://huggingface.co/CohereLabs/cohere-transcribe-03-2026) |
+| Cohere Transcribe 2 (2B) INT8 | export with `scripts/export_cohere_transcribe2.py` | [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) |
+| Cohere Transcribe 2 Nano (450M) INT8 | [investguy/cohere-transcribe-2.0-nano-int8-onnx](https://huggingface.co/investguy/cohere-transcribe-2.0-nano-int8-onnx) | [CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) |
 | Sortformer 4spk v2 and v2.1 | [v2](https://huggingface.co/altunenes/parakeet-rs/blob/main/diar_streaming_sortformer_4spk-v2.onnx), [v2.1](https://huggingface.co/altunenes/parakeet-rs/blob/main/diar_streaming_sortformer_4spk-v2.1.onnx) | [v2](https://huggingface.co/nvidia/diar_streaming_sortformer_4spk-v2), [v2.1](https://huggingface.co/nvidia/diar_streaming_sortformer_4spk-v2.1) |
 | Sortformer Ultra 8spk v1 | [investguy/ultra_diar_streaming_sortformer_8spk_v1_onnx](https://huggingface.co/investguy/ultra_diar_streaming_sortformer_8spk_v1_onnx) | [devsy0117/ultra_diar_streaming_sortformer_8spk_v1](https://huggingface.co/devsy0117/ultra_diar_streaming_sortformer_8spk_v1) |
 | Nemotron-3 Diarization (offline, low, verylow, ultralow) | [investguy/nemotron3-diarization-onnx](https://huggingface.co/investguy/nemotron3-diarization-onnx) | [nvidia/Nemotron-3-Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) |
@@ -241,7 +242,7 @@ Download links for every model are in the table above.
 - CTC, Granite TurboCTC, TDT, and Fluid Speech Pro: offline ASR. TDT and Fluid Speech Pro cover 25 languages with automatic language detection
 - EOU, Nemotron (English and multilingual 3.5), and Multitalker: streaming ASR
 - Unified: offline and buffered streaming RNNT
-- Cohere Transcribe: offline multilingual ASR, 14 languages, long-form supported
+- Cohere Transcribe 2 and Nano: offline multilingual ASR, 14 languages, long-form supported
 - Sortformer v2, v2.1, Ultra 8-speaker, and Nemotron-3 Diarization: speaker diarization
 - Ark ASR: offline speech-LLM (Whisper encoder and Qwen2 LM, greedy)
 - oruk-fourier-2b INT4 and mixed INT4/INT8: ONNX bundles only, no Rust loader in this crate yet

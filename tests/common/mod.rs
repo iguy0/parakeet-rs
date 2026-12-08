@@ -104,9 +104,12 @@ pub fn eou_dir() -> PathBuf {
     resolve("PARAKEET_EOU_DIR", "models/realtime-eou-120m")
 }
 pub fn cohere_dir() -> PathBuf {
+    resolve("PARAKEET_COHERE_DIR", "models/cohere-transcribe-2.0-int8")
+}
+pub fn cohere_nano_dir() -> PathBuf {
     resolve(
-        "PARAKEET_COHERE_DIR",
-        "models/cohere-transcribe-03-2026-int8",
+        "PARAKEET_COHERE_NANO_DIR",
+        "models/cohere-transcribe-2.0-nano-int8",
     )
 }
 pub fn ark_dir() -> PathBuf {
@@ -150,29 +153,17 @@ pub fn eou_available() -> bool {
     )
 }
 pub fn cohere_available() -> bool {
-    let d = cohere_dir();
-    if !d.is_dir() || !d.join("tokenizer.json").exists() {
-        return false;
-    }
-    // Mirror model_cohere candidate resolution (int8 quantized preferred), both
-    // flat and nested `onnx/` layouts.
-    let enc = [
-        "onnx/encoder_model_quantized.onnx",
-        "encoder_model_quantized.onnx",
-        "onnx/encoder_model.onnx",
-        "encoder_model.onnx",
-        "onnx/encoder_model_fp16.onnx",
-        "encoder_model_fp16.onnx",
-    ];
-    let dec = [
-        "onnx/decoder_model_merged_quantized.onnx",
-        "decoder_model_merged_quantized.onnx",
-        "onnx/decoder_model_merged.onnx",
-        "decoder_model_merged.onnx",
-        "onnx/decoder_model_merged_fp16.onnx",
-        "decoder_model_merged_fp16.onnx",
-    ];
-    enc.iter().any(|f| d.join(f).exists()) && dec.iter().any(|f| d.join(f).exists())
+    cohere_dir_available(&cohere_dir())
+}
+pub fn cohere_dir_available(d: &std::path::Path) -> bool {
+    // Mirror model_cohere candidate resolution (int8 preferred), flat and `onnx/`.
+    let has = |graph: &str| {
+        ["int8.onnx", "onnx"].iter().any(|ext| {
+            d.join(format!("{graph}.{ext}")).is_file()
+                || d.join(format!("onnx/{graph}.{ext}")).is_file()
+        })
+    };
+    d.join("tokenizer.json").exists() && has("encoder") && has("decoder")
 }
 
 pub fn ark_available() -> bool {

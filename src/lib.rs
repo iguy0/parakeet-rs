@@ -111,7 +111,7 @@ pub use multitalker::{
 };
 
 #[cfg(feature = "cohere")]
-pub use cohere::CohereASR;
+pub use cohere::{CohereASR, CohereTranscriptMode};
 
 #[cfg(feature = "ark-asr")]
 pub use ark_asr::{ArkAsr, ArkLongAudioPolicy};

@@ -1,104 +1,87 @@
-//! Cohere Transcribe ASR engine.
+//! Cohere Transcribe 2 ASR engine.
 //!
-//! 2B parameter Conformer encoder + lightweight Transformer decoder.
-//! Takes raw 16 kHz mono f32 audio, returns transcribed text.
-//! Supports 14 languages via explicit language selection.
+//! RoPE FastConformer encoder + lightweight Transformer decoder, in a 2B and a
+//! 450M ("nano") size. Takes raw 16 kHz mono f32 audio, returns transcribed
+//! text. 14 languages, set explicitly or detected by the model, and verbatim or
+//! clean transcripts.
 //!
-//! Consumes a HuggingFace-standard ONNX export: the encoder takes
-//! pre-computed log-mel features and the decoder is a merged graph using
-//! the standard `past_key_values.N.{decoder,encoder}.{key,value}` cache
-//! convention.
-//!
-//! [`onnx-community/cohere-transcribe-03-2026-ONNX`](https://huggingface.co/onnx-community/cohere-transcribe-03-2026-ONNX)
-//! is one such export (FP32, FP16, INT8, and INT4 variants available).
-//! To produce your own from the upstream PyTorch checkpoint, install
-//! [`optimum`](https://github.com/huggingface/optimum) and run:
+//! Export either checkpoint to INT8 ONNX with
+//! `scripts/export_cohere_transcribe2.py`:
 //!
 //! ```sh
-//! optimum-cli export onnx \
-//!     --model CohereLabs/cohere-transcribe-03-2026 \
-//!     --task automatic-speech-recognition-with-past \
-//!     ./cohere-onnx
+//! python scripts/export_cohere_transcribe2.py \
+//!     --model CohereLabs/cohere-transcribe-2.0 \
+//!     --output-dir ./cohere-transcribe-2.0-int8
 //! ```
 //!
-//! No custom export script is needed for the merged graph - the `cohere_asr`
-//! model type is supported by Optimum's standard exporter. An optional
-//! steady-state decoder (`decoder_model_steady[_quantized].onnx`, produced
-//! by `scripts/export_cohere_steady_decoder.py`) skips the first-step `If`
-//! on later tokens. It is used automatically when the file is present.
+//! The model's word timestamp heads are not exported yet.
 
 use crate::audio::{FeatureCache, extract_features_with_cache};
 use crate::config::PreprocessorConfig;
 use crate::error::{Error, Result};
 use crate::execution::ModelConfig as ExecutionConfig;
-use crate::model_cohere::{CohereEncoderOutput, CohereModel, N_MELS};
-use ndarray::{Array2, Axis};
+use crate::model_cohere::{CohereModel, CrossCache, N_MELS, PastCache};
+use ndarray::Axis;
 use std::collections::HashMap;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
-// Special token literals that drive the decoder prompt. The canonical
-// prompt structure is produced by CohereAsrProcessor in transformers and
-// matches the shape model.generate() expects:
+// The decoder prompt, as `CohereAsrV2Processor` builds it:
 //
-//   [▁, <|startofcontext|>, <|startoftranscript|>, <|emo:undefined|>,
-//    <|src_lang|>, <|tgt_lang|>, <|pnc|>/<|nopnc|>, <|itn|>/<|noitn|>,
-//    <|notimestamp|>, <|nodiarize|>]
+//   [▁, <|startofcontext|>, <|startoftranscript|>, <|pnc|>,
+//    <|verbatim|>/<|clean|>, <|language|>/<|unklang|>]
 //
-// `▁` (SentencePiece word boundary) is the model's
-// `decoder_start_token_id`. Source and target languages are both the
-// same ISO code for pure transcription. Emotion and diarisation are
-// fixed to "undefined"/"no" since the model's ASR task does not use
-// them.
+// `▁` (SentencePiece word boundary) is the model's `decoder_start_token_id`.
+// `<|unklang|>` asks the model to detect the language itself.
 const TOKEN_WORD_BOUNDARY: &str = "\u{2581}";
 const TOKEN_STARTOFCONTEXT: &str = "<|startofcontext|>";
 const TOKEN_STARTOFTRANSCRIPT: &str = "<|startoftranscript|>";
-const TOKEN_EMO_UNDEFINED: &str = "<|emo:undefined|>";
-const TOKEN_ENDOFTEXT: &str = "<|endoftext|>";
 const TOKEN_PNC: &str = "<|pnc|>";
-const TOKEN_NOPNC: &str = "<|nopnc|>";
-const TOKEN_NOTIMESTAMP: &str = "<|notimestamp|>";
-const TOKEN_NODIARIZE: &str = "<|nodiarize|>";
-const TOKEN_ITN: &str = "<|itn|>";
-const TOKEN_NOITN: &str = "<|noitn|>";
+const TOKEN_VERBATIM: &str = "<|verbatim|>";
+const TOKEN_CLEAN: &str = "<|clean|>";
+const TOKEN_UNKLANG: &str = "<|unklang|>";
+const TOKEN_ENDOFTEXT: &str = "<|endoftext|>";
 
-/// Hard upper bound on output tokens enforced by the model
-/// (`max_position_embeddings = 1024`). The user-configurable
-/// `max_decode_tokens` cannot exceed this.
-const MAX_DECODE_TOKENS_LIMIT: usize = 1024;
+/// Language code that lets the model detect the spoken language.
+const AUTO_LANGUAGE: &str = "auto";
 
-/// Default maximum output tokens per transcription. 512 is enough for
-/// ~40 seconds of typical speech at the model's tokenisation rate, which
-/// covers the training range (`max_audio_clip_s = 35`).
+/// Hard upper bound on output tokens (`max_position_embeddings` is 4096,
+/// less the prompt).
+const MAX_DECODE_TOKENS_LIMIT: usize = 4090;
+
+/// Default maximum output tokens per window, the checkpoint's
+/// `generation_config.max_length`.
 const DEFAULT_MAX_DECODE_TOKENS: usize = 512;
 
-/// Training chunk length recorded in `preprocessor_config.json`
-/// (`max_audio_clip_s`). Vendor docs also set `overlap_chunk_second = 5`,
-/// and positional embeddings cap the encoder at about 5000 frames. Audio
-/// longer than this is not guaranteed to transcribe; use
-/// [`CohereASR::transcribe_audio_long`].
+/// Longest window the vendor processor feeds the model (`max_audio_clip_s`).
+/// Use [`CohereASR::transcribe_audio_long`] for longer audio.
 const TRAINING_CHUNK_SECS: f32 = 35.0;
 
-// The 14 languages officially supported by Cohere Transcribe
-// (cohere-transcribe-03-2026). The tokenizer contains `<|xx|>` placeholders
-// for ~180 ISO codes but only these have trained weights.
-// See https://docs.cohere.com/docs/transcribe.
+// The 14 languages the model is trained on. The tokenizer holds `<|xx|>`
+// placeholders for many more.
 const SUPPORTED_LANGUAGES: &[&str] = &[
     "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
 ];
+
+/// How the transcript treats disfluencies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CohereTranscriptMode {
+    /// Keep fillers and repetitions, as spoken. The model's default.
+    #[default]
+    Verbatim,
+    /// Leave out fillers and repetitions, which suits dictation.
+    Clean,
+}
 
 struct DecoderTokens {
     decoder_start: i64,
     startofcontext: i64,
     sot: i64,
-    emo_undefined: i64,
-    eos: i64,
     pnc: i64,
-    nopnc: i64,
-    notimestamp: i64,
-    nodiarize: i64,
-    itn: i64,
-    noitn: i64,
+    verbatim: i64,
+    clean: i64,
+    unklang: i64,
+    eos: i64,
 }
 
 impl DecoderTokens {
@@ -107,14 +90,11 @@ impl DecoderTokens {
             decoder_start: require_token(tokenizer, TOKEN_WORD_BOUNDARY)?,
             startofcontext: require_token(tokenizer, TOKEN_STARTOFCONTEXT)?,
             sot: require_token(tokenizer, TOKEN_STARTOFTRANSCRIPT)?,
-            emo_undefined: require_token(tokenizer, TOKEN_EMO_UNDEFINED)?,
-            eos: require_token(tokenizer, TOKEN_ENDOFTEXT)?,
             pnc: require_token(tokenizer, TOKEN_PNC)?,
-            nopnc: require_token(tokenizer, TOKEN_NOPNC)?,
-            notimestamp: require_token(tokenizer, TOKEN_NOTIMESTAMP)?,
-            nodiarize: require_token(tokenizer, TOKEN_NODIARIZE)?,
-            itn: require_token(tokenizer, TOKEN_ITN)?,
-            noitn: require_token(tokenizer, TOKEN_NOITN)?,
+            verbatim: require_token(tokenizer, TOKEN_VERBATIM)?,
+            clean: require_token(tokenizer, TOKEN_CLEAN)?,
+            unklang: require_token(tokenizer, TOKEN_UNKLANG)?,
+            eos: require_token(tokenizer, TOKEN_ENDOFTEXT)?,
         })
     }
 }
@@ -139,7 +119,7 @@ fn cohere_preprocessor_config() -> PreprocessorConfig {
     }
 }
 
-/// Cohere Transcribe ASR engine.
+/// Cohere Transcribe 2 ASR engine.
 pub struct CohereASR {
     model: CohereModel,
     tokenizer: Tokenizer,
@@ -152,7 +132,7 @@ pub struct CohereASR {
     tokens: DecoderTokens,
     /// Maximum number of tokens to generate per `transcribe_audio` call.
     /// Defaults to [`DEFAULT_MAX_DECODE_TOKENS`] (512). Capped at
-    /// [`MAX_DECODE_TOKENS_LIMIT`] (1024).
+    /// [`MAX_DECODE_TOKENS_LIMIT`].
     max_decode_tokens: usize,
     /// Window length used by [`Self::transcribe_audio_long`].
     /// Defaults to [`TRAINING_CHUNK_SECS`].
@@ -160,22 +140,13 @@ pub struct CohereASR {
 }
 
 impl CohereASR {
-    /// Load the Cohere Transcribe model from a directory.
+    /// Load a Cohere Transcribe 2 model (2B or nano) from a directory.
     ///
-    /// The directory must contain (flat or under `onnx/`):
-    /// - one of `encoder_model[_quantized|_fp16].onnx` (+ `.onnx_data` companions)
-    /// - one of `decoder_model_merged[_quantized|_fp16].onnx` (+ `.onnx_data`)
+    /// The directory must contain (graphs flat or under `onnx/`), as written by
+    /// `scripts/export_cohere_transcribe2.py`:
+    /// - `encoder.int8.onnx` or `encoder.onnx` (+ `.data`)
+    /// - `decoder.int8.onnx` or `decoder.onnx` (+ `.data`)
     /// - `tokenizer.json`
-    ///
-    /// Optional, same flat or `onnx/` layout:
-    /// `decoder_model_steady.onnx` or `decoder_model_steady_quantized.onnx`.
-    /// When present, decode steps after the first use that graph. Disable
-    /// with [`Self::set_use_steady_decoder`].
-    ///
-    /// parameters are hardcoded since they are fixed by the encoder graph.
-    ///
-    /// This layout matches the [`onnx-community/cohere-transcribe-03-2026-ONNX`](https://huggingface.co/onnx-community/cohere-transcribe-03-2026-ONNX)
-    /// HF repository.
     pub fn from_pretrained<P: AsRef<Path>>(
         model_dir: P,
         exec_config: Option<ExecutionConfig>,
@@ -224,10 +195,8 @@ impl CohereASR {
         })
     }
 
-    /// Training chunk length (in seconds) recorded in the upstream
-    /// `preprocessor_config.json` (`max_audio_clip_s`). Audio past this
-    /// length is not guaranteed; [`Self::transcribe_audio_long`] splits
-    /// on that window.
+    /// Longest window (in seconds) the vendor processor feeds the model.
+    /// [`Self::transcribe_audio_long`] splits longer audio.
     pub fn training_chunk_secs(&self) -> f32 {
         TRAINING_CHUNK_SECS
     }
@@ -252,82 +221,45 @@ impl CohereASR {
     }
 
     /// Set the maximum number of tokens the decoder will emit per call.
-    /// Values above the model's hard limit (1024) are clamped.
+    /// Values above the model's hard limit are clamped.
     pub fn set_max_decode_tokens(&mut self, max: usize) {
         self.max_decode_tokens = max.clamp(1, MAX_DECODE_TOKENS_LIMIT);
     }
 
-    /// Record per-step decoder durations for the next transcription.
+    /// Transcribe raw 16 kHz mono f32 audio samples in one window.
     ///
-    /// Default is off. Enabling clears any samples already stored. Read them
-    /// with [`Self::decoder_step_millis`] after `transcribe_audio`.
-    pub fn set_record_decoder_steps(&mut self, enabled: bool) {
-        self.model.set_record_steps(enabled);
-    }
-
-    /// Milliseconds spent inside each decoder step of the last recorded call.
-    pub fn decoder_step_millis(&self) -> &[f64] {
-        self.model.step_millis()
-    }
-
-    /// Parallel to [`Self::decoder_step_millis`]: true when that step ran the
-    /// steady-state decoder graph.
-    pub fn decoder_step_used_steady(&self) -> &[bool] {
-        self.model.step_used_steady()
-    }
-
-    /// Use the steady-state decoder for steps after the first.
-    ///
-    /// Default is on when `decoder_model_steady[_quantized].onnx` was found
-    /// at load. Passing `false` forces the merged graph for every step.
-    /// Passing `true` does nothing when that file was not loaded.
-    pub fn set_use_steady_decoder(&mut self, enabled: bool) {
-        self.model.set_use_steady_decoder(enabled);
-    }
-
-    /// Whether a steady-state decoder graph was loaded.
-    pub fn steady_decoder_loaded(&self) -> bool {
-        self.model.steady_decoder_loaded()
-    }
-
-    /// Transcribe raw 16 kHz mono f32 audio samples.
-    ///
-    /// `language` is an ISO 639-1 code (e.g. `"en"`, `"fr"`, `"de"`, `"ja"`).
-    /// `punctuation` controls whether output includes punctuation and
-    /// capitalisation. `itn` enables inverse text normalisation
-    /// (e.g. "twenty three" -> "23").
+    /// `language` is an ISO 639-1 code (e.g. `"en"`, `"fr"`, `"de"`, `"ja"`),
+    /// or `"auto"` to let the model detect it. Pass the code when you know it
+    /// and the clip is under about 4 s. The output is always punctuated.
     ///
     /// # Long-form audio
     ///
-    /// The model was trained on clips up to 35 s ([`Self::training_chunk_secs`]).
-    /// The Hugging Face model card sets `max_audio_clip_s = 35` and
-    /// `overlap_chunk_second = 5`, and positional embeddings cover about
-    /// 5000 encoder frames. Audio longer than about 35 s is not guaranteed
-    /// to transcribe correctly. Use [`Self::transcribe_audio_long`] for
-    /// longer clips.
+    /// Audio past 35 s ([`Self::training_chunk_secs`]) is not guaranteed to
+    /// transcribe correctly. Use [`Self::transcribe_audio_long`] for it.
     pub fn transcribe_audio(
         &mut self,
         audio: &[f32],
         language: &str,
-        punctuation: bool,
-        itn: bool,
+        mode: CohereTranscriptMode,
     ) -> Result<String> {
-        if audio.is_empty() {
+        let lang_token = if language == AUTO_LANGUAGE {
+            self.tokens.unklang
+        } else {
+            self.lang_tokens.get(language).copied().ok_or_else(|| {
+                Error::Config(format!(
+                    "Unsupported language '{}'. Supported: {:?} or '{AUTO_LANGUAGE}'",
+                    language,
+                    self.supported_languages()
+                ))
+            })?
+        };
+        // Per-feature normalisation needs at least two mel frames.
+        if audio.len() < 2 * self.preprocessor.hop_length {
             return Ok(String::new());
         }
 
-        let lang_token = self.lang_tokens.get(language).copied().ok_or_else(|| {
-            Error::Config(format!(
-                "Unsupported language '{}'. Supported: {:?}",
-                language,
-                self.supported_languages()
-            ))
-        })?;
-
-        // 1. Mel features. extract_features_raw returns [T, N_MELS] after
-        //    preemphasis + STFT + log-mel + per-feature normalisation, which
-        //    matches the CohereAsrFeatureExtractor pipeline. We add a batch
-        //    axis to get [1, T, N_MELS] for the encoder.
+        // 1. Mel features: [T, N_MELS] after preemphasis + STFT + log-mel +
+        //    per-feature normalisation, plus a batch axis.
         //
         // `as_standard_layout().to_owned()` is required because `insert_axis`
         // on a view may produce non-standard strides, but ort::TensorRef
@@ -342,30 +274,25 @@ impl CohereASR {
         let mel_3d = mel_2d.insert_axis(Axis(0)).as_standard_layout().to_owned();
 
         // 2. Encoder
-        let encoder_out = self.model.run_encoder(&mel_3d)?;
+        let cross = self.model.run_encoder(&mel_3d)?;
 
-        // 3. Build the canonical Cohere decoder prompt matching what
-        //    CohereAsrProcessor in transformers produces. The source and
-        //    target language tokens are both the caller's `language` code
-        //    since this is pure transcription (no translation).
+        // 3. Decoder prompt
         let t = &self.tokens;
-        let pnc_token = if punctuation { t.pnc } else { t.nopnc };
-        let itn_token = if itn { t.itn } else { t.noitn };
-        let prompt = vec![
+        let mode_token = match mode {
+            CohereTranscriptMode::Verbatim => t.verbatim,
+            CohereTranscriptMode::Clean => t.clean,
+        };
+        let prompt = [
             t.decoder_start,
             t.startofcontext,
             t.sot,
-            t.emo_undefined,
+            t.pnc,
+            mode_token,
             lang_token,
-            lang_token,
-            pnc_token,
-            itn_token,
-            t.notimestamp,
-            t.nodiarize,
         ];
 
         // 4. Greedy decode loop
-        let token_ids = self.decode_greedy(&prompt, &encoder_out)?;
+        let token_ids = self.decode_greedy(&prompt, &cross)?;
 
         // 5. Detokenise (skip special tokens)
         let text = self
@@ -376,28 +303,20 @@ impl CohereASR {
             )
             .map_err(|e| Error::Tokenizer(format!("Failed to decode tokens: {e}")))?;
 
-        // Strip leading stray punctuation the decoder sometimes emits
-        // before the first real token.
-        let cleaned = text
-            .trim()
-            .trim_start_matches(['.', '?', '!', ','])
-            .trim()
-            .to_string();
-
-        Ok(cleaned)
+        Ok(text.trim().to_string())
     }
 
     /// Transcribe audio that may be longer than [`Self::max_chunk_secs`].
     ///
     /// Each window is at most `max_chunk_secs` (default 35). The cut is the
     /// quietest 100 ms frame in the last 5 s of the window. Chunk texts are
-    /// joined with `""` for `ja` and `zh`, and with a single space otherwise.
+    /// joined with `""` for `ja` and `zh` (or, with `"auto"`, for text mostly
+    /// in Chinese characters or kana), and with a single space otherwise.
     pub fn transcribe_audio_long(
         &mut self,
         audio: &[f32],
         language: &str,
-        punctuation: bool,
-        itn: bool,
+        mode: CohereTranscriptMode,
     ) -> Result<String> {
         if audio.is_empty() {
             return Ok(String::new());
@@ -407,7 +326,7 @@ impl CohereASR {
         let ranges = chunk_ranges(audio, max_samples, sample_rate);
         let mut parts = Vec::with_capacity(ranges.len());
         for (start, end) in ranges {
-            let text = self.transcribe_audio(&audio[start..end], language, punctuation, itn)?;
+            let text = self.transcribe_audio(&audio[start..end], language, mode)?;
             if !text.is_empty() {
                 parts.push(text);
             }
@@ -415,53 +334,24 @@ impl CohereASR {
         Ok(join_chunk_texts(language, &parts))
     }
 
-    /// Greedy autoregressive decode using the merged decoder's growing
-    /// `past_key_values` cache. The first call feeds the prompt and lets
-    /// the model populate the cross-attention encoder cache; subsequent
-    /// calls feed one token at a time.
-    fn decode_greedy(
-        &mut self,
-        prompt: &[i64],
-        encoder_out: &CohereEncoderOutput,
-    ) -> Result<Vec<i64>> {
-        let mut past_kv = self.model.empty_past();
+    /// Greedy autoregressive decode: the prompt first, then one token at a
+    /// time against the growing self-attention cache.
+    fn decode_greedy(&mut self, prompt: &[i64], cross: &CrossCache) -> Result<Vec<i64>> {
         let mut output_tokens: Vec<i64> = Vec::new();
-
-        // First step: feed entire prompt
-        let prompt_tensor = Array2::from_shape_vec((1, prompt.len()), prompt.to_vec())
-            .map_err(|e| Error::Model(format!("Prompt tensor shape error: {e}")))?;
-        let (logits, new_past) =
+        let (mut next_token, mut past) =
             self.model
-                .run_decoder_step(&prompt_tensor, past_kv, encoder_out)?;
-        past_kv = new_past;
+                .run_decoder_step(prompt, PastCache::default(), cross)?;
 
-        let mut next_token = argmax(logits.as_slice().unwrap());
-        if next_token == self.tokens.eos {
-            return Ok(output_tokens);
-        }
-        output_tokens.push(next_token);
-
-        // Continue one token at a time up to the configured max.
-        for _ in 1..self.max_decode_tokens {
-            let token_tensor = Array2::from_shape_vec((1, 1), vec![next_token])
-                .map_err(|e| Error::Model(format!("Token tensor shape error: {e}")))?;
-            let (logits, new_past) =
-                self.model
-                    .run_decoder_step(&token_tensor, past_kv, encoder_out)?;
-            past_kv = new_past;
-
-            next_token = argmax(logits.as_slice().unwrap());
-            if next_token == self.tokens.eos {
-                break;
-            }
+        while next_token != self.tokens.eos {
             output_tokens.push(next_token);
-
-            // Detect n-gram repetition: if the last N tokens match a
-            // previous sequence the model is stuck in a loop.
-            if let Some(repeat_len) = find_ngram_repetition(&output_tokens, 8) {
-                output_tokens.truncate(output_tokens.len() - repeat_len);
+            if let Some(excess) = find_decoder_loop(&output_tokens) {
+                output_tokens.truncate(output_tokens.len() - excess);
                 break;
             }
+            if output_tokens.len() >= self.max_decode_tokens {
+                break;
+            }
+            (next_token, past) = self.model.run_decoder_step(&[next_token], past, cross)?;
         }
 
         Ok(output_tokens)
@@ -484,28 +374,25 @@ fn require_token(tokenizer: &Tokenizer, literal: &str) -> Result<i64> {
         .ok_or_else(|| Error::Tokenizer(format!("Tokenizer is missing required token {literal}")))
 }
 
-/// Check if the token sequence ends with a repeated n-gram of length
-/// `>= min_len`. Returns `Some(repeat_len)` if the last `repeat_len` tokens
-/// are an exact copy of the preceding segment.
-fn find_ngram_repetition(tokens: &[i64], min_len: usize) -> Option<usize> {
+/// Detect a stuck decoder: the output ends in the same block of tokens three or
+/// more times over at least [`LOOP_MIN_TOKENS`] tokens. Returns how many
+/// trailing tokens to drop to keep one copy of the block.
+///
+/// A phrase said twice is left alone, since verbatim transcripts keep real
+/// repetitions.
+fn find_decoder_loop(tokens: &[i64]) -> Option<usize> {
     let n = tokens.len();
-    if n < min_len * 2 {
-        return None;
-    }
-    for repeat_len in min_len..=(n / 2) {
-        let tail = &tokens[n - repeat_len..];
-        let prev = &tokens[n - 2 * repeat_len..n - repeat_len];
-        if tail == prev {
-            return Some(repeat_len);
+    for period in 1..=n / 3 {
+        let repeats = LOOP_MIN_TOKENS.div_ceil(period).max(3);
+        let span = repeats * period;
+        if span <= n && (n - span + period..n).all(|i| tokens[i] == tokens[i - period]) {
+            return Some(span - period);
         }
     }
     None
 }
 
-/// Greedy argmax over a slice of f32 logits.
-fn argmax(logits: &[f32]) -> i64 {
-    crate::tensor_utils::argmax_f32(logits).0 as i64
-}
+const LOOP_MIN_TOKENS: usize = 24;
 
 fn chunk_sample_limit(max_chunk_secs: f32, sample_rate: u32) -> Result<usize> {
     if !max_chunk_secs.is_finite() || max_chunk_secs <= 0.0 || sample_rate == 0 {
@@ -543,9 +430,23 @@ fn chunk_ranges(audio: &[f32], max_samples: usize, sample_rate: u32) -> Vec<(usi
     ranges
 }
 
-fn chunk_separator(language: &str) -> &'static str {
+fn is_chinese_or_japanese(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
+}
+
+fn chunk_separator(language: &str, parts: &[String]) -> &'static str {
     match language {
         "ja" | "zh" => "",
+        AUTO_LANGUAGE => {
+            let letters = parts
+                .iter()
+                .flat_map(|p| p.chars())
+                .filter(|c| c.is_alphabetic());
+            let (cjk, total) = letters.fold((0usize, 0usize), |(cjk, total), c| {
+                (cjk + usize::from(is_chinese_or_japanese(c)), total + 1)
+            });
+            if 2 * cjk > total { "" } else { " " }
+        }
         _ => " ",
     }
 }
@@ -556,7 +457,7 @@ fn join_chunk_texts(language: &str, parts: &[String]) -> String {
         .filter(|part| !part.is_empty())
         .map(String::as_str)
         .collect::<Vec<_>>()
-        .join(chunk_separator(language))
+        .join(chunk_separator(language, parts))
 }
 
 #[cfg(test)]
@@ -564,32 +465,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_argmax() {
-        assert_eq!(argmax(&[0.1, 0.5, 0.3, 0.9, 0.2]), 3);
-        assert_eq!(argmax(&[1.0, 0.0, 0.0]), 0);
-    }
-
-    #[test]
     fn test_supported_languages_count() {
-        // Cohere Transcribe officially ships trained weights for 14 languages
+        // Cohere Transcribe 2 is trained on 14 languages
         assert_eq!(SUPPORTED_LANGUAGES.len(), 14);
     }
 
     #[test]
-    fn test_ngram_repetition_detection() {
-        // No repetition
-        assert_eq!(find_ngram_repetition(&[1, 2, 3, 4, 5, 6, 7, 8], 4), None);
-
-        // Repeated 4-gram: [1,2,3,4] appears twice
-        assert_eq!(find_ngram_repetition(&[1, 2, 3, 4, 1, 2, 3, 4], 4), Some(4));
-
-        // Repeated 8-gram
-        let mut tokens = vec![10, 20, 30, 40, 50, 60, 70, 80];
-        tokens.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80]);
-        assert_eq!(find_ngram_repetition(&tokens, 8), Some(8));
-
-        // Too short to detect
-        assert_eq!(find_ngram_repetition(&[1, 2, 1, 2], 4), None);
+    fn decoder_loop_needs_three_copies() {
+        let phrase: Vec<i64> = (1..=10).collect();
+        // A phrase said twice is real speech.
+        assert_eq!(find_decoder_loop(&phrase.repeat(2)), None);
+        // Three copies of a 10-token phrase: keep one.
+        assert_eq!(find_decoder_loop(&phrase.repeat(3)), Some(20));
+        // A short block needs enough copies to cover LOOP_MIN_TOKENS.
+        assert_eq!(find_decoder_loop(&[7; 23]), None);
+        assert_eq!(find_decoder_loop(&[7; 24]), Some(23));
+        assert_eq!(find_decoder_loop(&[]), None);
     }
 
     #[test]
@@ -624,9 +515,9 @@ mod tests {
         assert_eq!(join_chunk_texts("ja", &parts), "helloworld");
         assert_eq!(join_chunk_texts("zh", &parts), "helloworld");
         assert_eq!(join_chunk_texts("en", &parts), "hello world");
-        assert_eq!(chunk_separator("ja"), "");
-        assert_eq!(chunk_separator("zh"), "");
-        assert_eq!(chunk_separator("en"), " ");
+        assert_eq!(join_chunk_texts("auto", &parts), "hello world");
+        let cjk = vec!["こんにちは".to_string(), "世界".to_string()];
+        assert_eq!(join_chunk_texts("auto", &cjk), "こんにちは世界");
         assert_eq!(
             join_chunk_texts("en", &["a".to_string(), String::new(), "b".to_string()]),
             "a b"

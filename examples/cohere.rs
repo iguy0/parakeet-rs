@@ -1,40 +1,32 @@
 /*
-Cohere Transcribe ASR — offline multilingual transcription.
+Cohere Transcribe 2 — offline multilingual transcription (2B or nano).
 
-2B parameter encoder-decoder model supporting 14 languages with inverse text norm.
-
-Download the ONNX export from:
-https://huggingface.co/onnx-community/cohere-transcribe-03-2026-ONNX
+Export a checkpoint first:
+  python scripts/export_cohere_transcribe2.py \
+    --model CohereLabs/cohere-transcribe-2.0 --output-dir ./cohere
 
 Usage:
   cargo run --release --example cohere --features cohere -- \
-    <model_dir> <audio.wav> [lang] [pnc] [itn]
+    <model_dir> <audio.wav> [lang|auto] [verbatim|clean]
 
 Examples:
   cargo run --release --example cohere --features cohere -- ./cohere audio.wav
-  cargo run --release --example cohere --features cohere -- ./cohere audio.wav en true false
-  cargo run --release --example cohere --features cohere -- ./cohere audio.wav ja true true
+  cargo run --release --example cohere --features cohere -- ./cohere audio.wav auto
+  cargo run --release --example cohere --features cohere -- ./cohere audio.wav en clean
 
 Languages: ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh
-
-NOTE on long audio:
-Vendor docs set max_audio_clip_s=35 and overlap_chunk_second=5. Positional
-embeddings cover about 5000 encoder frames, so audio past ~35 s is not
-guaranteed. Use CohereASR::transcribe_audio_long, which cuts each window at
-the quietest 100 ms frame in the last 5 s and joins chunk text with "" for
-ja/zh and " " otherwise. transcribe_audio remains the single-window call.
 */
 
 #[cfg(feature = "cohere")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use parakeet_rs::CohereASR;
+    use parakeet_rs::{CohereASR, CohereTranscriptMode};
     use std::env;
     use std::time::Instant;
 
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "Usage: {} <model_dir> <audio.wav> [lang] [pnc] [itn]",
+            "Usage: {} <model_dir> <audio.wav> [lang|auto] [verbatim|clean]",
             args[0]
         );
         std::process::exit(1);
@@ -43,8 +35,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model_dir = &args[1];
     let audio_path = &args[2];
     let language = args.get(3).map(String::as_str).unwrap_or("en");
-    let pnc = args.get(4).map(|s| s == "true").unwrap_or(true);
-    let itn = args.get(5).map(|s| s == "true").unwrap_or(false);
+    let mode = match args.get(4).map(String::as_str) {
+        None | Some("verbatim") => CohereTranscriptMode::Verbatim,
+        Some("clean") => CohereTranscriptMode::Clean,
+        Some(other) => return Err(format!("Unknown transcript mode '{other}'").into()),
+    };
 
     let mut reader = hound::WavReader::open(audio_path)?;
     let spec = reader.spec();
@@ -68,17 +63,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let duration_secs = audio.len() as f32 / 16000.0;
     println!(
-        "Audio: {:.2}s, language={}, pnc={}, itn={}",
-        duration_secs, language, pnc, itn
+        "Audio: {:.2}s, language={}, mode={:?}",
+        duration_secs, language, mode
     );
 
     println!("Loading Cohere model...");
     let load_start = Instant::now();
-    let mut model = CohereASR::from_pretrained(model_dir, None)?;
+    // The library default is 4 intra-op threads; these models gain about 1.6x
+    // from 8 and much less beyond that.
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    let config = parakeet_rs::ExecutionConfig::new().with_intra_threads(threads);
+    let mut model = CohereASR::from_pretrained(model_dir, Some(config))?;
     println!("Loaded in {:.2}s", load_start.elapsed().as_secs_f32());
 
     let start = Instant::now();
-    let text = model.transcribe_audio(&audio, language, pnc, itn)?;
+    let text = model.transcribe_audio_long(&audio, language, mode)?;
     let elapsed = start.elapsed().as_secs_f32();
 
     println!("\n{}", text);

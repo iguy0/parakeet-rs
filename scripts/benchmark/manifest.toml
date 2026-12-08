@@ -100,9 +100,10 @@ datascience-staff-meeting = { dir = "samples/datascience-staff-meeting", note = 
 #       --features "sortformer multitalker cohere" -- --nocapture
 #   -> runs Nemotron + Multitalker + Cohere ASR (WER/CER/RTF) and Sortformer
 #      diarization (DER/JER/RTF), writing both CSVs under samples/.
-#   Cohere int8 dir: models/cohere-transcribe-03-2026-int8 (onnx/*_quantized.onnx).
+#   Cohere Transcribe 2 dirs: models/cohere-transcribe-2.0-int8 and
+#   models/cohere-transcribe-2.0-nano-int8 (scripts/export_cohere_transcribe2.py).
 #
 # Model dirs (env-overridable; defaults under models/):
 #   PARAKEET_CTC_DIR PARAKEET_TDT_DIR PARAKEET_UNIFIED_DIR
-#   PARAKEET_EOU_DIR PARAKEET_COHERE_DIR (+ the Nemotron/Multitalker/Sortformer
+#   PARAKEET_EOU_DIR PARAKEET_COHERE_DIR PARAKEET_COHERE_NANO_DIR (+ the Nemotron/Multitalker/Sortformer
 #   vars listed above).

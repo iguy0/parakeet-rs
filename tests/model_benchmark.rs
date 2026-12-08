@@ -10,7 +10,7 @@
 //!   - Nemotron streaming ASR (default ASR)            — no cargo feature needed
 //!   - Sortformer 4spk v2.1 diarization                — `--features sortformer`
 //!   - Multitalker speaker-attributed streaming ASR    — `--features multitalker`
-//!   - Cohere Transcribe                               — `--features cohere`
+//!   - Cohere Transcribe 2 (2B and nano)               — `--features cohere`
 //!   - Ark ASR                                         — `--features ark-asr`
 //!   - Granite TurboCTC                                — no cargo feature needed
 //!
@@ -658,201 +658,42 @@ fn eou_streaming_wer() {
 }
 
 #[cfg(feature = "cohere")]
-fn cohere_steady_present() -> bool {
-    // Keep in lockstep with `STEADY_DECODER_CANDIDATES` in src/model_cohere.rs.
-    const CANDIDATES: &[&str] = &[
-        "onnx/decoder_model_steady_quantized.onnx",
-        "decoder_model_steady_quantized.onnx",
-        "onnx/decoder_model_steady.onnx",
-        "decoder_model_steady.onnx",
-    ];
-    let dir = cohere_dir();
-    CANDIDATES.iter().any(|name| dir.join(name).is_file())
-}
-
-#[cfg(feature = "cohere")]
-fn mean_ms(steps: &[f64]) -> f64 {
-    if steps.is_empty() {
-        0.0
-    } else {
-        steps.iter().sum::<f64>() / steps.len() as f64
-    }
-}
-
-#[cfg(feature = "cohere")]
-#[test]
-#[ignore = "prints mean milliseconds per Cohere decoder step"]
-fn cohere_decode_step_timing() {
-    use parakeet_rs::CohereASR;
-    if !cohere_available() {
-        skip(
-            "cohere_decode_step_timing",
-            &format!("model not found at {}", cohere_dir().display()),
-        );
+fn cohere_wer(test: &str, label: &str, dir: std::path::PathBuf) {
+    use parakeet_rs::{CohereASR, CohereTranscriptMode};
+    if !cohere_dir_available(&dir) {
+        skip(test, &format!("model not found at {}", dir.display()));
         return;
     }
-    let Some(sample) = sample_named("smoke") else {
-        skip("cohere_decode_step_timing", "samples/smoke missing");
-        return;
-    };
-    let (audio, _) = load_wav_mono_16k(&sample.wav);
-    let audio_secs = audio.len() as f64 / 16_000.0;
-    let mut model =
-        CohereASR::from_pretrained(cohere_dir(), Some(execution_config())).expect("load cohere");
-
-    let time_run = |model: &mut CohereASR, audio: &[f32], steady: bool| {
-        model.set_use_steady_decoder(steady);
-        model.set_record_decoder_steps(true);
+    run_asr_bench(test, label, "offline", "greedy", smoke_max_wer(), |audio| {
+        let mut m = CohereASR::from_pretrained(&dir, Some(execution_config())).expect("load cohere");
         let t0 = Instant::now();
-        let text = model
-            .transcribe_audio(audio, "en", true, false)
+        let text = m
+            .transcribe_audio_long(audio, "en", CohereTranscriptMode::default())
             .expect("cohere transcribe");
-        let elapsed = t0.elapsed().as_secs_f64();
-        let steps = model.decoder_step_millis().to_vec();
-        let used = model.decoder_step_used_steady().to_vec();
-        (text, elapsed, steps, used)
-    };
-
-    let (merged_text, merged_elapsed, merged_steps, _) = time_run(&mut model, &audio, false);
-    let merged_tail = if merged_steps.len() > 1 {
-        mean_ms(&merged_steps[1..])
-    } else {
-        0.0
-    };
-    eprintln!(
-        "\n[cohere_decode_step_timing] merged steps={} mean_ms={:.3} tail_mean_ms={merged_tail:.3} total_step_ms={:.1} wall_s={merged_elapsed:.3} RTFx={:.2}",
-        merged_steps.len(),
-        mean_ms(&merged_steps),
-        merged_steps.iter().sum::<f64>(),
-        audio_secs / merged_elapsed.max(1e-9)
-    );
-    eprintln!("[cohere_decode_step_timing] merged transcript: {merged_text}");
-    assert!(
-        !merged_steps.is_empty(),
-        "expected at least one decoder step"
-    );
-
-    if !cohere_steady_present() {
-        eprintln!(
-            "[cohere_decode_step_timing] steady graph not present beside {}; merged-only",
-            cohere_dir().display()
-        );
-        return;
-    }
-    assert!(
-        model.steady_decoder_loaded(),
-        "steady file is present but was not loaded"
-    );
-    let (steady_text, steady_elapsed, steady_steps, used) = time_run(&mut model, &audio, true);
-    let steady_only: Vec<f64> = steady_steps
-        .iter()
-        .zip(used.iter())
-        .filter_map(|(ms, steady)| steady.then_some(*ms))
-        .collect();
-    let merged_only: Vec<f64> = steady_steps
-        .iter()
-        .zip(used.iter())
-        .filter_map(|(ms, steady)| (!steady).then_some(*ms))
-        .collect();
-    eprintln!(
-        "[cohere_decode_step_timing] steady steps={} steady_mean_ms={:.3} merged_steps_in_run={} merged_mean_ms={:.3} wall_s={steady_elapsed:.3} RTFx={:.2}",
-        steady_only.len(),
-        mean_ms(&steady_only),
-        merged_only.len(),
-        mean_ms(&merged_only),
-        audio_secs / steady_elapsed.max(1e-9)
-    );
-    eprintln!("[cohere_decode_step_timing] steady transcript: {steady_text}");
-    assert_eq!(
-        steady_text, merged_text,
-        "steady and merged transcripts diverged"
-    );
-    assert!(
-        !steady_only.is_empty(),
-        "expected at least one steady decoder step"
-    );
-}
-
-#[cfg(feature = "cohere")]
-#[test]
-fn cohere_steady_decoder_identical() {
-    use parakeet_rs::CohereASR;
-    if !cohere_available() {
-        skip(
-            "cohere_steady_decoder_identical",
-            &format!("model not found at {}", cohere_dir().display()),
-        );
-        return;
-    }
-    if !cohere_steady_present() {
-        skip(
-            "cohere_steady_decoder_identical",
-            &format!(
-                "steady decoder not beside {} (decoder_model_steady[_quantized].onnx)",
-                cohere_dir().display()
-            ),
-        );
-        return;
-    }
-    let Some(sample) = sample_named("smoke") else {
-        skip("cohere_steady_decoder_identical", "samples/smoke missing");
-        return;
-    };
-    let (audio, _) = load_wav_mono_16k(&sample.wav);
-    let mut model =
-        CohereASR::from_pretrained(cohere_dir(), Some(execution_config())).expect("load cohere");
-    assert!(
-        model.steady_decoder_loaded(),
-        "steady file is present but was not loaded"
-    );
-    model.set_use_steady_decoder(true);
-    let with_steady = model
-        .transcribe_audio(&audio, "en", true, false)
-        .expect("cohere steady transcribe");
-    model.set_use_steady_decoder(false);
-    let without_steady = model
-        .transcribe_audio(&audio, "en", true, false)
-        .expect("cohere merged transcribe");
-    eprintln!("\n[cohere_steady_decoder_identical] transcript: {with_steady}");
-    assert_eq!(
-        with_steady, without_steady,
-        "steady-state decoder transcript diverged from the merged decoder"
-    );
+        (text, t0.elapsed().as_secs_f32())
+    });
 }
 
 #[cfg(feature = "cohere")]
 #[test]
 fn cohere_offline_wer() {
-    use parakeet_rs::CohereASR;
-    if !cohere_available() {
-        skip(
-            "cohere_offline_wer",
-            &format!("model not found at {}", cohere_dir().display()),
-        );
-        return;
-    }
-    run_asr_bench(
-        "cohere_offline_wer",
-        "cohere-transcribe-int8",
-        "offline",
-        "greedy",
-        smoke_max_wer(),
-        |audio| {
-            let mut m = CohereASR::from_pretrained(cohere_dir(), Some(execution_config()))
-                .expect("load cohere");
-        let t0 = Instant::now();
-            let text = m
-                .transcribe_audio(audio, "en", true, false)
-                .expect("cohere transcribe");
-        (text, t0.elapsed().as_secs_f32())
-        },
+    cohere_wer("cohere_offline_wer", "cohere-transcribe-2.0-int8", cohere_dir());
+}
+
+#[cfg(feature = "cohere")]
+#[test]
+fn cohere_nano_offline_wer() {
+    cohere_wer(
+        "cohere_nano_offline_wer",
+        "cohere-transcribe-2.0-nano-int8",
+        cohere_nano_dir(),
     );
 }
 
 #[cfg(feature = "cohere")]
 #[test]
 fn cohere_decode_output_unchanged() {
-    use parakeet_rs::CohereASR;
+    use parakeet_rs::{CohereASR, CohereTranscriptMode};
     if !cohere_available() {
         skip(
             "cohere_decode_output_unchanged",
@@ -868,7 +709,7 @@ fn cohere_decode_output_unchanged() {
     let mut model =
         CohereASR::from_pretrained(cohere_dir(), Some(execution_config())).expect("load cohere");
     let text = model
-        .transcribe_audio(&audio, "en", true, false)
+        .transcribe_audio(&audio, "en", CohereTranscriptMode::default())
         .expect("cohere transcribe");
     let reference = reference_for(&sample);
     let w = wer(&reference, &text);
@@ -902,7 +743,7 @@ fn cohere_decode_output_unchanged() {
 #[cfg(feature = "cohere")]
 #[test]
 fn cohere_long_form_wer() {
-    use parakeet_rs::CohereASR;
+    use parakeet_rs::{CohereASR, CohereTranscriptMode};
     let bench_all = std::env::var("PARAKEET_BENCH_ALL")
         .map(|v| v != "0" && !v.is_empty())
         .unwrap_or(false);
@@ -936,13 +777,13 @@ fn cohere_long_form_wer() {
         CohereASR::from_pretrained(cohere_dir(), Some(execution_config())).expect("load cohere");
     let t0 = Instant::now();
     let text = model
-        .transcribe_audio_long(&audio, "en", true, false)
+        .transcribe_audio_long(&audio, "en", CohereTranscriptMode::default())
         .expect("cohere long transcribe");
     let proc_secs = t0.elapsed().as_secs_f32();
     let reference = reference_for(&sample);
     let w = record_asr(
         &sample.name,
-        "cohere-transcribe-int8",
+        "cohere-transcribe-2.0-int8",
         "long",
         "greedy",
         &requested_ep(),
@@ -1401,7 +1242,7 @@ fn asr_thread_sweep() {
                 skip("asr_thread_sweep", "cohere requires cargo feature cohere");
                 #[cfg(feature = "cohere")]
                 {
-                    use parakeet_rs::CohereASR;
+                    use parakeet_rs::{CohereASR, CohereTranscriptMode};
                     if !cohere_available() {
                         skip(
                             "asr_thread_sweep",
@@ -1420,7 +1261,7 @@ fn asr_thread_sweep() {
                                 let mut m = CohereASR::from_pretrained(cohere_dir(), Some(cfg))
                                     .expect("load cohere");
                                 Box::new(move |audio: &[f32]| {
-                                    m.transcribe_audio(audio, "en", true, false)
+                                    m.transcribe_audio(audio, "en", CohereTranscriptMode::default())
                                         .expect("cohere transcribe")
                                 })
                             },
@@ -2447,7 +2288,7 @@ fn matrix_load_asr(
                 .map(|mut m| -> MatrixRun {
                     Box::new(move |a| {
                         let t = m
-                            .transcribe_audio_long(a, "en", true, false)
+                            .transcribe_audio_long(a, "en", parakeet_rs::CohereTranscriptMode::default())
                             .expect("cohere long transcribe");
                         (t, None)
                     })
@@ -2827,29 +2668,32 @@ fn knob_nemotron() {
 
 #[cfg(feature = "cohere")]
 fn knob_cohere() {
-    use parakeet_rs::CohereASR;
+    use parakeet_rs::{CohereASR, CohereTranscriptMode};
+    use CohereTranscriptMode::{Clean, Verbatim};
     if !cohere_available() {
         return skip("knob_cohere", "model missing");
     }
-    // (name, chunk secs, punctuation, itn, steady decoder)
-    let configs: [(&str, f32, bool, bool, bool); 7] = [
-        ("chunk35", 35.0, true, false, true),
-        ("chunk30", 30.0, true, false, true),
-        ("chunk25", 25.0, true, false, true),
-        ("chunk20", 20.0, true, false, true),
-        ("chunk35_itn", 35.0, true, true, true),
-        ("chunk35_nopunct", 35.0, false, false, true),
-        ("chunk35_merged_decoder", 35.0, true, false, false),
+    let label = cohere_dir()
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cohere".into());
+    // (name, chunk secs, language, transcript mode)
+    let configs: [(&str, f32, &str, CohereTranscriptMode); 6] = [
+        ("chunk35", 35.0, "en", Verbatim),
+        ("chunk30", 30.0, "en", Verbatim),
+        ("chunk25", 25.0, "en", Verbatim),
+        ("chunk20", 20.0, "en", Verbatim),
+        ("chunk35_clean", 35.0, "en", Clean),
+        ("chunk35_auto", 35.0, "auto", Verbatim),
     ];
-    for (name, chunk, punct, itn, steady) in configs {
-        knob_run("cohere-transcribe-int8", name, false, |audio| {
+    for (name, chunk, language, mode) in configs {
+        knob_run(&label, name, false, |audio| {
             let mut m = CohereASR::from_pretrained(cohere_dir(), Some(execution_config()))
                 .map_err(|e| e.to_string())?;
             m.set_max_chunk_secs(chunk);
-            m.set_use_steady_decoder(steady);
             let t0 = Instant::now();
             let text = m
-                .transcribe_audio_long(audio, "en", punct, itn)
+                .transcribe_audio_long(audio, language, mode)
                 .map_err(|e| e.to_string())?;
             Ok((text, t0.elapsed().as_secs_f32()))
         });
