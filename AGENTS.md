@@ -363,6 +363,14 @@ flowchart LR
 
  `int4` keeps 4-bit everywhere except what has no 4-bit op (3 frontend Conv2d, norms, attention MatMuls). `mixed` puts the frontend `conv_out`, all 146 encoder MatMuls and the decoder `lm_head`, `v_proj` and `down_proj` (57 nodes) at 8 bit; q/k/o/gate/up and the token embedding stay 4-bit. WER differences of 0.2 points are about 4 words and are noise on committee (1721 words), so choose by fidelity: the transcript edit distance to FP32 is the better signal. `accuracy_level=4` is 30% faster than float compute on this CPU; decode stops scaling past 8 threads (graph KV plumbing dominates). `mixed` decodes about 25% slower (3.5 vs 4.6 tok/s).
  Sensitivity study (12 committee chunks, teacher-forced KL against FP32 decoder logits, lower is better): all-4-bit decoder 0.052; `lm_head` 8-bit 0.051; `v_proj` 8-bit 0.042; `down_proj` 8-bit 0.036; attention q/k/v/o 8-bit 0.033; first/last two layers 8-bit 0.044; block 16 instead of 32 0.042; `v_proj`+`down_proj`+`lm_head` 8-bit 0.023 (block 32) and 0.017 (block 16); adding q/k/o 0.013. Encoder output cosine vs FP32: 4-bit 0.982 (relative error 19%), 8-bit 0.9995 (3%), so the audio encoder is where 4-bit hurts and the first thing to promote.
+- **Musci-ASR INT4 results** (`Musci-research/Musci-ASR-qwen-1019-hf` @ `90caacb`, GRPO fine-tune of Qwen3-ASR-1.7B, same 24-layer encoder / 28-layer decoder / hidden 2048 graph as the sherpa exporter). Native HF snapshot remapped onto the pinned exporter (`0829a577`); tied `lm_head` copied from `embed_tokens`. FP32 ONNX vs PyTorch on the export dummy: conv max abs 4e-6, encoder 0, decoder 1.6e-5. Quantized with `scripts/quantize_qwen3_asr_int4.py` (RTN, `accuracy_level=4`). Bundles (not in the repo): `models/musci-asr-qwen-1019-int4-onnx`, `models/musci-asr-qwen-1019-int4-mixed-onnx`. Harness: `models/oruk-fourier-2b-work/bench.py --source models/musci-asr-qwen-1019-work/musci-input`. CPU 4 threads, greedy, 20 s quiet-point chunks. WER %:
+
+| Bundle | Size | Smoke | Committee | Datascience | RTFx (committee / datascience) | Decode tok/s |
+|--------|------|-------|-----------|-------------|--------------------------------|--------------|
+| `--recipe int4` (block 32) | 1.4 GB | 0.0 | 8.53 | 6.33 | 1.34 / 1.26 | 4.9 |
+| `--recipe mixed` (block 16 / INT8 block 64) | 2.0 GB | 0.0 | 7.66 | 6.62 | 0.98 / 0.96 | 3.6 |
+
+ Op counts match the oruk bundles (int4: 1+146+197 `MatMulNBits` 4-bit; mixed: those encoder and `conv_out` nodes plus 57 decoder nodes at 8-bit). Transcript edits of int4 vs mixed: smoke 0, committee 70 (4.2% of int4 words), datascience 108 (2.3%). FP32 WER on these clips was not run. The published Open ASR average (4.36, bf16, H200) is a different set.
 - Validation is otherwise manual via `examples/` with downloaded ONNX weights (including `examples/ark_asr.rs`, feature `ark-asr`).
 
 ---
